@@ -324,12 +324,12 @@ pub struct HGKLetter {
 }
 
 pub trait GreekLetters {
-    fn gkletters(&self) -> GreekLetterHolder;
+    fn gkletters(&self) -> GreekLetterHolder<'_>;
 }
 
 impl GreekLetters for str {
     #[inline]
-    fn gkletters(&self) -> GreekLetterHolder {
+    fn gkletters(&self) -> GreekLetterHolder<'_> {
         new_gkletters(self)
     }
 }
@@ -386,7 +386,7 @@ impl<'a> DoubleEndedIterator for GreekLetterHolder<'a> {
 }
 
 #[inline]
-pub fn new_gkletters(s: &str) -> GreekLetterHolder {
+pub fn new_gkletters(s: &str) -> GreekLetterHolder<'_> {
     let len = s.len();
     GreekLetterHolder {
         string: s,
@@ -981,7 +981,6 @@ pub fn hgk_compare_multiple_forms(str1: &str, str2: &str, ignore_duplicates: boo
     let str1_norm = hgk_convert(str1, HgkUnicodeMode::CombiningOnly);
     let str2_norm = hgk_convert(str2, HgkUnicodeMode::CombiningOnly);
 
-    let is_correct;
     let mut s1: Vec<&str> = str1_norm.split(',').map(|s| s.trim()).collect();
     let mut s2: Vec<&str> = str2_norm.split(',').map(|s| s.trim()).collect();
 
@@ -999,26 +998,17 @@ pub fn hgk_compare_multiple_forms(str1: &str, str2: &str, ignore_duplicates: boo
             .collect::<Vec<&str>>();
     }
 
-    if s1.len() != s2.len() {
-        is_correct = false;
-    } else {
-        let mut all_found = true;
-        for a in s1 {
-            let mut found = false;
-            for b in &s2 {
-                if hgk_compare(a, b, 0) == 0 {
-                    found = true;
-                    break;
+    //every form in s1 must be found in s2, and each form in s2 can only be matched once
+    s1.len() == s2.len()
+        && s1.iter().all(
+            |a| match s2.iter().position(|b| hgk_compare(a, b, 0) == 0) {
+                Some(i) => {
+                    s2.swap_remove(i);
+                    true
                 }
-            }
-            if !found {
-                all_found = false;
-                break;
-            }
-        }
-        is_correct = all_found;
-    }
-    is_correct
+                None => false,
+            },
+        )
 }
 
 //set compare_type to 0xFFFF for diacritic insensitive
@@ -1145,8 +1135,8 @@ mod tests {
         // }
 
         let mut rdr = csv::Reader::from_path(csvfile).unwrap(); //Reader::from_reader(io::stdin());
-        let mut line_number = 2; //start on line 2 because header row
-        for result in rdr.records() {
+                                                                //start on line 2 because header row
+        for (line_number, result) in (2..).zip(rdr.records()) {
             // The iterator yields Result<StringRecord, Error>, so we check the error here.
             let record = result.unwrap();
 
@@ -1199,7 +1189,6 @@ mod tests {
                     line_number
                 );
             }
-            line_number += 1;
         }
     }
 
@@ -1314,8 +1303,10 @@ mod tests {
         let b = hex::decode(s.replace(' ', "")).unwrap();
 
         let res: Vec<u16> = b
-            .chunks_exact(2)
-            .map(|a| u16::from_be_bytes([a[0], a[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|a| u16::from_be_bytes(*a))
             .collect();
 
         String::from_utf16(res.as_slice()).unwrap()
@@ -2060,6 +2051,26 @@ mod tests {
             }
         }
         println!("checked {} combinations against NFC", checked);
+    }
+
+    #[test]
+    fn compare_multiple_forms_matches_each_form_once() {
+        //(forms, forms, result when keeping duplicates, result when ignoring duplicates)
+        let cases = [
+            ("ἐνέγκω, ἐνέγκω", "ἐνέγκω, λύω", false, false),
+            ("abc, abc, def", "abc, def, def", false, true),
+            ("abc, def, def", "def, abc, def", true, true),
+            ("abc, def", "abc, def, def", false, true),
+            ("λύω, ἐνέγκω", "ἐνε\u{0301}γκω,λύω", true, true),
+            ("abc, def", "abc, xyz", false, false),
+        ];
+        for (a, b, keep, ignore) in cases {
+            //the order of the arguments must not matter
+            for (x, y) in [(a, b), (b, a)] {
+                assert_eq!(hgk_compare_multiple_forms(x, y, false), keep, "{x} / {y}");
+                assert_eq!(hgk_compare_multiple_forms(x, y, true), ignore, "{x} / {y}");
+            }
+        }
     }
 
     #[test]
