@@ -206,42 +206,84 @@ fn get_precomposed_string(letter: char, diacritics: u32) -> String {
 }
 
 //cargo test --no-default-features -- --nocapture
+/// Precomposed character for `letter` + `diacritics` (underdot ignored), or None
+/// if Unicode has no single code point for that exact combination.
+#[cfg(not(feature = "unicode-normalization"))]
+fn precomposed_char(letter: char, diacritics: u32) -> Option<char> {
+    let diacritics = diacritics & !HGK_UNDERDOT;
+    if diacritics == HGK_NO_DIACRITICS {
+        return Some(letter);
+    }
+    let c = match (letter, diacritics) {
+        ('ρ', HGK_ROUGH) => 'ῥ',
+        ('ρ', HGK_SMOOTH) => 'ῤ',
+        ('Ρ', HGK_ROUGH) => 'Ῥ',
+        // get_precomposed returns the letter unchanged for letters not in its table
+        _ => get_precomposed(letter, diacritics),
+    };
+    if c == '\u{0000}' || c == letter {
+        None
+    } else {
+        Some(c)
+    }
+}
+
+/// Produces the same output as NFC without depending on unicode-normalization:
+/// compose as many marks as possible (in canonical order) into one precomposed
+/// character, then append the underdot (ccc 220, sorts before the marks above)
+/// and any marks that could not be composed.
 #[cfg(not(feature = "unicode-normalization"))]
 fn get_precomposed_string(letter: char, diacritics: u32) -> String {
-    let mut s = vec![];
-    s.push(get_precomposed(letter, diacritics));
-    if letter == 'ρ' && (diacritics & HGK_ROUGH) == HGK_ROUGH {
-        s.clear();
-        s.push('ῥ');
-    } else if letter == 'ρ' && (diacritics & HGK_SMOOTH) == HGK_SMOOTH {
-        s.clear();
-        s.push('ῤ');
-    } else if letter == 'Ρ' && (diacritics & HGK_ROUGH) == HGK_ROUGH {
-        s.clear();
-        s.push('Ῥ');
-    } else if letter == 'Ρ' && (diacritics & HGK_SMOOTH) == HGK_SMOOTH {
-        s.clear();
-        s.push('Ρ');
-        s.push('\u{0313}');
+    if letter == '\u{0000}' {
+        return String::new(); //no letter
     }
+
+    // marks above the letter (ccc 230), in the same order as get_composing_chars()
+    const MARKS_ABOVE: [(u32, char); 8] = [
+        (HGK_MACRON, '\u{0304}'),
+        (HGK_BREVE, '\u{0306}'),
+        (HGK_DIAERESIS, '\u{0308}'),
+        (HGK_ROUGH, '\u{0314}'),
+        (HGK_SMOOTH, '\u{0313}'),
+        (HGK_ACUTE, '\u{0301}'),
+        (HGK_GRAVE, '\u{0300}'),
+        (HGK_CIRCUMFLEX, '\u{0342}'),
+    ];
+
+    let mut base = letter;
+    let mut composed = HGK_NO_DIACRITICS;
+    let mut uncomposed: Vec<char> = vec![];
+
+    for (diacritic, combining) in MARKS_ABOVE {
+        if (diacritics & diacritic) != diacritic {
+            continue;
+        }
+        // once one mark above fails to compose, NFC blocks the later ones
+        if uncomposed.is_empty() {
+            if let Some(c) = precomposed_char(letter, composed | diacritic) {
+                base = c;
+                composed |= diacritic;
+                continue;
+            }
+        }
+        uncomposed.push(combining);
+    }
+
+    // iota subscript (ccc 240) is not blocked by uncomposed marks above (ccc 230)
+    if (diacritics & HGK_IOTA_SUBSCRIPT) == HGK_IOTA_SUBSCRIPT {
+        match precomposed_char(letter, composed | HGK_IOTA_SUBSCRIPT) {
+            Some(c) => base = c,
+            None => uncomposed.push('\u{0345}'),
+        }
+    }
+
+    let mut s = String::new();
+    s.push(base);
     if (diacritics & HGK_UNDERDOT) == HGK_UNDERDOT {
         s.push('\u{0323}');
     }
-    if s[0] == '\u{0000}' {
-        if (diacritics & HGK_MACRON) == HGK_MACRON {
-            s.clear();
-            s = get_composing_chars(letter, diacritics);
-            s.remove(0);
-            s[0] = get_precomposed(letter, HGK_MACRON); //this replaces the combining macron
-        } else {
-            s.clear();
-            s = get_composing_chars(letter, diacritics);
-        }
-    }
-    if s[0] == '\u{0000}' {
-        return "".to_string();
-    }
-    s.into_iter().collect::<String>()
+    s.extend(uncomposed);
+    s
 }
 
 fn get_pua_string(letter: char, diacritics: u32) -> String {
@@ -606,6 +648,10 @@ impl HGKLetter {
                 } else {
                     the_letter = ch;
                 }
+                //not in the tables, e.g. lunate sigma or ano teleia: keep the character
+                if the_letter == '\u{0000}' {
+                    the_letter = ch;
+                }
             } else {
                 match ch {
                     '\u{0300}' => diacritics |= HGK_GRAVE,
@@ -668,9 +714,11 @@ impl HGKLetter {
         match d {
             HGK_ROUGH => {
                 self.diacritics &= !(HGK_SMOOTH | HGK_DIAERESIS);
+                self.remove_circumflex_without_breathing();
             }
             HGK_SMOOTH => {
                 self.diacritics &= !(HGK_ROUGH | HGK_DIAERESIS);
+                self.remove_circumflex_without_breathing();
             }
             HGK_ACUTE => {
                 self.diacritics &= !(HGK_GRAVE | HGK_CIRCUMFLEX);
@@ -692,6 +740,9 @@ impl HGKLetter {
             }
             HGK_DIAERESIS => {
                 self.diacritics &= !(HGK_ROUGH | HGK_SMOOTH);
+                if matches!(self.letter, 'Ι' | 'Υ') {
+                    self.diacritics &= !(HGK_ACUTE | HGK_GRAVE | HGK_CIRCUMFLEX | HGK_MACRON);
+                }
             }
             HGK_UNDERDOT => {}
             _ => {
@@ -700,20 +751,40 @@ impl HGKLetter {
         }
     }
 
+    //capitals only take a circumflex together with a breathing
+    fn remove_circumflex_without_breathing(&mut self) {
+        if self.letter.is_greek_capital_vowel()
+            && (self.diacritics & (HGK_ROUGH | HGK_SMOOTH)) == HGK_NO_DIACRITICS
+        {
+            self.diacritics &= !HGK_CIRCUMFLEX;
+        }
+    }
+
     fn is_legal(&mut self, d: u32) -> bool {
         match d {
             HGK_ROUGH => self.letter.is_greek_vowel() || self.letter == 'ρ' || self.letter == 'Ρ',
-            HGK_SMOOTH => self.letter.is_greek_vowel() || self.letter == 'ρ' || self.letter == 'Ρ',
+            HGK_SMOOTH => {
+                self.letter.is_greek_vowel()
+                    || self.letter == 'ρ'
+                    //capital rho does not take a smooth breathing, but an existing one can be turned off
+                    || (self.letter == 'Ρ' && (self.diacritics & HGK_SMOOTH) == HGK_SMOOTH)
+            }
             HGK_ACUTE => self.letter.is_greek_vowel(),
             HGK_GRAVE => self.letter.is_greek_vowel(),
-            HGK_CIRCUMFLEX => self.letter.is_long_or_short() || self.letter.is_long(),
+            HGK_CIRCUMFLEX => {
+                (self.letter.is_long_or_short() || self.letter.is_long())
+                    //capitals need a breathing, but an existing circumflex can always be turned off
+                    && (!self.letter.is_greek_capital_vowel()
+                        || (self.diacritics & (HGK_ROUGH | HGK_SMOOTH | HGK_CIRCUMFLEX))
+                            != HGK_NO_DIACRITICS)
+            }
             HGK_MACRON => self.letter.is_long_or_short(),
             HGK_BREVE => self.letter.is_long_or_short(),
             HGK_IOTA_SUBSCRIPT => {
-                matches!(self.letter, 'α' | 'ω' | 'η')
+                matches!(self.letter, 'α' | 'ω' | 'η' | 'Α' | 'Ω' | 'Η')
             }
             HGK_DIAERESIS => {
-                matches!(self.letter, 'ι' | 'υ')
+                matches!(self.letter, 'ι' | 'υ' | 'Ι' | 'Υ')
             }
             HGK_UNDERDOT => true,
             _ => false,
@@ -760,9 +831,14 @@ impl HGKIsLongOrShort for char {
 
 pub trait HGKIsGreekVowel {
     fn is_greek_vowel(&self) -> bool;
+    fn is_greek_capital_vowel(&self) -> bool;
 }
 
 impl HGKIsGreekVowel for char {
+    fn is_greek_capital_vowel(&self) -> bool {
+        matches!(self, 'Α' | 'Ε' | 'Η' | 'Ι' | 'Ο' | 'Υ' | 'Ω')
+    }
+
     fn is_greek_vowel(&self) -> bool {
         //let letter2 = self.to_lowercase();
         matches!(
@@ -847,6 +923,9 @@ pub fn hgk_toggle_diacritic_str_end(
         }
         len += 1;
     }
+    if len > slen {
+        return s.to_string(); //only combining marks: there is no letter to change
+    }
 
     len = slen - len;
     let mut start: String = s.chars().take(len).collect();
@@ -860,6 +939,9 @@ pub fn hgk_toggle_diacritic_str_end(
 }
 
 pub fn hgk_toggle_diacritic_str(l: &str, d: u32, on_only: bool, mode: HgkUnicodeMode) -> String {
+    if l.is_empty() {
+        return String::new();
+    }
     let mut letter = HGKLetter::from_str(l);
     letter.toggle_diacritic(d, on_only);
     letter.to_string(mode)
@@ -1904,8 +1986,12 @@ mod tests {
         );
         assert_eq!(
             hgk_toggle_diacritic_str("Ρ", HGK_SMOOTH, false, HgkUnicodeMode::Precomposed),
-            "Ρ\u{0313}"
-        ); //there is no precomposed capital rho with smooth breathing
+            "Ρ"
+        ); //capital rho does not take a smooth breathing
+        assert_eq!(
+            hgk_toggle_diacritic_str("Ῥ", HGK_SMOOTH, false, HgkUnicodeMode::Precomposed),
+            "Ῥ"
+        );
         assert_eq!(
             hgk_toggle_diacritic_str("Ρ\u{0313}", HGK_SMOOTH, false, HgkUnicodeMode::Precomposed),
             "Ρ"
@@ -1918,5 +2004,135 @@ mod tests {
             hgk_toggle_diacritic_str("Ρ\u{0313}", HGK_ROUGH, false, HgkUnicodeMode::CombiningOnly),
             "Ρ\u{0314}"
         );
+    }
+
+    // Precomposed output without unicode-normalization must match real NFC
+    // for every letter and every combination of diacritics.
+    #[cfg(not(feature = "unicode-normalization"))]
+    #[test]
+    fn precomposed_matches_nfc() {
+        let letters = [
+            'α', 'ε', 'η', 'ι', 'ο', 'υ', 'ω', 'ρ', 'Α', 'Ε', 'Η', 'Ι', 'Ο', 'Υ', 'Ω', 'Ρ', 'β',
+            'σ',
+        ];
+        let all = [
+            HGK_MACRON,
+            HGK_BREVE,
+            HGK_DIAERESIS,
+            HGK_ROUGH,
+            HGK_SMOOTH,
+            HGK_ACUTE,
+            HGK_GRAVE,
+            HGK_CIRCUMFLEX,
+            HGK_IOTA_SUBSCRIPT,
+            HGK_UNDERDOT,
+        ];
+        let mut checked = 0;
+        for letter in letters {
+            for bits in 0u32..(1 << all.len()) {
+                let diacritics = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| bits & (1 << i) != 0)
+                    .fold(HGK_NO_DIACRITICS, |acc, (_, d)| acc | d);
+                let nfd: String = get_composing_chars(letter, diacritics)
+                    .into_iter()
+                    .collect();
+                let expected: String = nfd.nfc().collect();
+                assert_eq!(
+                    get_precomposed_string(letter, diacritics),
+                    expected,
+                    "get_precomposed_string {:?} {:#x}",
+                    letter,
+                    diacritics
+                );
+                // also through the public API, from both NFD and NFC input
+                for input in [nfd.clone(), expected.clone()] {
+                    assert_eq!(
+                        hgk_convert(&input, HgkUnicodeMode::Precomposed),
+                        expected,
+                        "hgk_convert {:?} {:#x}",
+                        letter,
+                        diacritics
+                    );
+                }
+                checked += 1;
+            }
+        }
+        println!("checked {} combinations against NFC", checked);
+    }
+
+    #[test]
+    fn toggle_keeps_unknown_characters() {
+        let modes = [
+            HgkUnicodeMode::Precomposed,
+            HgkUnicodeMode::PrecomposedPUA,
+            HgkUnicodeMode::CombiningOnly,
+        ];
+        for mode in modes {
+            //lunate sigma, stigma, theta symbol, ano teleia, Greek question mark
+            for s in ["λϲ", "αϛ", "αϑ", "α\u{0387}", "α\u{037E}"] {
+                //the unicode-normalization feature changes e.g. U+0387 to the equivalent U+00B7
+                let res = hgk_toggle_diacritic_str_end(s, HGK_ACUTE, false, mode);
+                assert_eq!(res.nfc().collect::<String>(), s.nfc().collect::<String>());
+            }
+            assert_eq!(hgk_toggle_diacritic_str("", HGK_ACUTE, false, mode), "");
+            //only a combining mark
+            let s = "\u{0301}";
+            assert_eq!(hgk_toggle_diacritic_str_end(s, HGK_ACUTE, false, mode), s);
+
+            //no key may delete a character or produce NUL
+            for ch in ('\u{0020}'..='\u{FFFF}').filter(|c| !hgk_is_combining(*c)) {
+                for d in [HGK_ROUGH, HGK_ACUTE, HGK_CIRCUMFLEX, HGK_IOTA_SUBSCRIPT] {
+                    let res = hgk_toggle_diacritic_str_end(&ch.to_string(), d, false, mode);
+                    assert!(!res.is_empty() && !res.contains('\u{0000}'), "{:?}", ch);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capital_letter_rules() {
+        let toggle =
+            |s: &str, d| hgk_toggle_diacritic_str(s, d, false, HgkUnicodeMode::Precomposed);
+        //iota subscript and diaeresis
+        assert_eq!(toggle("Α", HGK_IOTA_SUBSCRIPT), "\u{1FBC}");
+        assert_eq!(toggle("Ἠ", HGK_IOTA_SUBSCRIPT), "\u{1F98}");
+        assert_eq!(toggle("ᾨ", HGK_IOTA_SUBSCRIPT), "\u{1F68}");
+        assert_eq!(toggle("Ε", HGK_IOTA_SUBSCRIPT), "Ε");
+        assert_eq!(toggle("Ι", HGK_DIAERESIS), "\u{03AA}");
+        assert_eq!(toggle("Ύ", HGK_DIAERESIS), "\u{03AB}");
+        assert_eq!(toggle("Ϋ", HGK_DIAERESIS), "Υ");
+        assert_eq!(toggle("Α", HGK_DIAERESIS), "Α");
+        //circumflex only with a breathing
+        assert_eq!(toggle("Η", HGK_CIRCUMFLEX), "Η");
+        assert_eq!(toggle("Ή", HGK_CIRCUMFLEX), "Ή");
+        assert_eq!(toggle("Ἠ", HGK_CIRCUMFLEX), "\u{1F2E}");
+        assert_eq!(toggle("ᾩ", HGK_CIRCUMFLEX), "\u{1FAF}");
+        assert_eq!(toggle("Ἦ", HGK_CIRCUMFLEX), "\u{1F28}");
+        assert_eq!(toggle("Ἦ", HGK_ROUGH), "\u{1F2F}"); //change breathing
+        assert_eq!(toggle("Ἦ", HGK_SMOOTH), "Η"); //removing the breathing removes both
+        assert_eq!(toggle("Η\u{0342}", HGK_CIRCUMFLEX), "Η"); //existing text
+                                                              //lower case is not affected
+        assert_eq!(toggle("η", HGK_CIRCUMFLEX), "ῆ");
+        assert_eq!(toggle("ἦ", HGK_SMOOTH), "ῆ");
+    }
+
+    #[test]
+    fn precomposed_table_fixes() {
+        let p = HgkUnicodeMode::Precomposed;
+        // U+1FAF used to come out as U+AFAF
+        assert_eq!(hgk_convert("\u{1FAF}", p), "\u{1FAF}");
+        assert_eq!(
+            hgk_convert("\u{03A9}\u{0314}\u{0342}\u{0345}", p),
+            "\u{1FAF}"
+        );
+        // iota with breve is U+1FD0; eta has no precomposed breve form
+        assert_eq!(hgk_convert("\u{03B9}\u{0306}", p), "\u{1FD0}");
+        assert_eq!(hgk_convert("\u{03B7}\u{0306}", p), "\u{03B7}\u{0306}");
+        // capital + iota (prosgegrammeni) without breathing
+        assert_eq!(hgk_convert("\u{0391}\u{0345}", p), "\u{1FBC}");
+        assert_eq!(hgk_convert("\u{0397}\u{0345}", p), "\u{1FCC}");
+        assert_eq!(hgk_convert("\u{03A9}\u{0345}", p), "\u{1FFC}");
     }
 }
